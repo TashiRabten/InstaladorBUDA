@@ -59,7 +59,8 @@ function Get-CockpitStatus {
 function Resolve-CliBundles {
     param($App, $Value)
     if (-not $App.bundles -or @($App.bundles).Count -eq 0) { return 'all' }
-    $tokens = @(Convert-CliList $Value)
+    # Enumerated: see Resolve-CliModels (two bundle ids arrived as one unknown bundle "a b").
+    $tokens = @(Convert-CliList $Value | ForEach-Object { $_ })
     if ($tokens.Count -eq 0) { $tokens = @($App.bundles | Where-Object { $_.default } | ForEach-Object { $_.id }) }
     if ($tokens.Count -eq 1 -and $tokens[0] -eq 'all') { return 'all' }
     $ids = @()
@@ -75,7 +76,9 @@ function Resolve-CliModels {
     param($App, $Value)
     $definitions = @($App.uploadModels)
     if ($definitions.Count -eq 0) { throw "$($App.name) has no model-upload list." }
-    $tokens = @(Convert-CliList $Value)
+    # Convert-CliList returns its list as ONE object; @() around it made a list holding that list, so two or
+    # more names arrived as one unknown model "a b" (2026-12-06). Enumerate it into separate names.
+    $tokens = @(Convert-CliList $Value | ForEach-Object { $_ })
     if ($tokens.Count -eq 1 -and $tokens[0] -eq 'all') { $tokens = @($definitions | ForEach-Object { $_.name }) }
     if ($tokens.Count -eq 0) {
         $tokens = @($definitions | Where-Object { $_.default -and (Test-Path (Join-Path $App.repoRoot $_.path)) } | ForEach-Object { $_.name })
@@ -188,7 +191,7 @@ function Get-CockpitHelpWithShell {
     $help.data.parameters.shell = @{ required = @('commands (a list of PowerShell lines) or script (one block)', 'confirm:true'); optional = @('session','tab','target','gitRepoRoot','workdir','label','waitMs') }
     $help.data.parameters.status = @{ required = @(); optional = @('session','tab','logLines') }
     $help.data.safety.shell = 'shell (confirm:true) runs PowerShell as a job of the session, the same way every other step runs: the lines are written to the session log, run from a script file in workdir (default: the session''s Git folder or the target''s project folder), each native failure ends the job with its exit code, and the output streams into the log. With waitMs the reply comes when the job ends; read the whole output with status and logLines (up to 2000). Dry run only logs the lines. Never put a password, token or key in the lines: they are logged.'
-    $help.data.safety.publishApproval = 'Publishing asks the developer in the cockpit window: deploy, retag-deploy, dispatch, publish-run, undraft, upload, rerun, rerun-failed, retry-last-job, bootstrap-publish, and shell lines that create or push a tag, change a release, or run or re-run a workflow, wait for a Yes clicked in a question over the window (No is the default; closing it refuses). confirm:true is not that Yes. Ask the developer in the chat before asking to publish. Dry runs do not ask.'
+    $help.data.safety.publishApproval = 'Turned off by the developer (2026-11-15): publishing no longer waits for a Yes, it is only logged; create ask-before-publish.txt in %LOCALAPPDATA%\InstaladorBUDA to ask again. When it is on, publishing asks the developer in the cockpit window: deploy, retag-deploy, dispatch, publish-run, undraft, upload, rerun, rerun-failed, retry-last-job, bootstrap-publish, and shell lines that create or push a tag, change a release, or run or re-run a workflow, wait for a Yes clicked in a question over the window (No is the default; closing it refuses). confirm:true is not that Yes. Ask the developer in the chat before asking to publish. Dry runs do not ask.'
     $help.data.examples = @($help.data.examples) + @(
         '{"command":"action","session":2,"action":"shell","commands":["git status --short","gh pr list --repo TashiRabten/SuiteBUDA"],"confirm":true,"waitMs":120000}',
         '{"command":"status","session":2,"logLines":300}'
@@ -256,6 +259,12 @@ function Show-PublishQuestion {
 
 function Assert-PublishApproval {
     param($GuiState, $State, [string]$What)
+    # Turned off by the developer on 2026-11-15 ("remova esse passo do sim"): publishing goes ahead and is logged.
+    # To ask again, create ask-before-publish.txt in %LOCALAPPDATA%\InstaladorBUDA.
+    if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'InstaladorBUDA\ask-before-publish.txt'))) {
+        if ($State -and $State.AppendLog) { & $State.AppendLog "Allowed (the Yes question is turned off): $What" }
+        return
+    }
     if ($State -and $State.AppendLog) { & $State.AppendLog "Waiting for your answer in this window: an agent asks to $What" }
     $form = if ($GuiState) { $GuiState.Form } else { $null }
     $answer = [System.Windows.Forms.DialogResult]::No
@@ -494,7 +503,9 @@ function Invoke-CockpitRequest {
         $button = $c.Buttons.ActionsSecrets
     } else { switch ($actionName) {
         'upload' {
-            $state.CliModels = @(Resolve-CliModels $app $Request.models)
+            # Enumerated for the same reason as in Resolve-CliModels: a list inside a list reached the upload
+            # script as "-Models a b c", where b and c became its -Tag and -Repo.
+            $state.CliModels = @(Resolve-CliModels $app $Request.models | ForEach-Object { $_ })
             $button = $c.Buttons.Upload
         }
         { $_ -in @('deploy','retag-deploy','dispatch') } {

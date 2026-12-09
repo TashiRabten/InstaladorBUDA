@@ -217,7 +217,16 @@ function Get-FixCliWindowStatus {
 # with what main gained since the release (or shows the conflicts). It runs in this cockpit with the git and gh the
 # maintainer is signed in with, as Abrir PR does: a new contrib/ branch in a worktree of its own (the clone's own
 # checkout is not touched), Gitleaks on the commit and on the branch before the push, nothing forced. The signed
-# bundle path (fix-suggest, fix-inbox-*) stays for other developers' suggestions.
+# bundle path (fix-suggest, fix-inbox-*) stays for other developers' suggestions. Since 29/11 the LegendasBUDA too
+# (it has no BundleTool, so it is not in Get-FixAppTools; its sources are under src/main/java).
+
+# The apps fix-pr-installed takes, with the folder of their Java sources in the repository.
+function Get-FixInstalledPrApps {
+    $out = @{}
+    foreach ($name in (Get-FixAppTools).Keys) { $out[$name] = Get-FixSourceRoot $name }
+    $out['LegendasBUDA'] = 'src/main/java'
+    return $out
+}
 
 function Resolve-FixInstall {
     param($Settings, [string]$Name)
@@ -287,11 +296,12 @@ function Build-FixInstalledPrCommands {
     ) + @(Build-FixPrPublishLines $Plan)
 }
 
-# CLI fix-pr-installed: target SuiteBUDA, ScanBUDA or TradutorBUDA; optional title, body, version, install.
+# CLI fix-pr-installed: target SuiteBUDA, ScanBUDA, TradutorBUDA or LegendasBUDA; optional title, body, version, install.
 function Invoke-FixInstalledPr {
     param($Request, $TabState, [bool]$Confirmed)
     $name = [string]$Request.target
-    if (-not (Get-FixAppTools)[$name]) { throw "fix-pr-installed: target é SuiteBUDA, ScanBUDA ou TradutorBUDA (veio '$name')." }
+    $prApps = Get-FixInstalledPrApps
+    if (-not $prApps.ContainsKey($name)) { throw "fix-pr-installed: target é SuiteBUDA, ScanBUDA, TradutorBUDA ou LegendasBUDA (veio '$name')." }
     $app = Get-App $name
     if (-not $app) { throw "O app '$name' não está em apps.json." }
     if ($TabState.IsRunning) { throw "A sessão $($TabState.Id) já tem um job rodando: use outra sessão ou espere." }
@@ -315,7 +325,7 @@ function Invoke-FixInstalledPr {
     $plan = @{
         App = $name; Version = $version; RepoRoot = [string]$app.repoRoot; Branch = $branch; Tag = $base.Label; BaseRef = $base.Reference
         Worktree = Join-Path ([string]$settings.worktreeRoot) "$name\$($branch.Replace('/', '-'))"; From = Join-Path $install 'source'
-        SourceRoot = (Get-FixSourceRoot $name); Scanner = $scanner; GitHubRepo = $repoSlug; Title = $title
+        SourceRoot = [string]$prApps[$name]; Scanner = $scanner; GitHubRepo = $repoSlug; Title = $title
         MessageFile = $messageFile; BodyFile = $bodyFile; ResultFile = $resultFile
     }
     $commands = Build-FixInstalledPrCommands $plan

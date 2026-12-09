@@ -119,6 +119,26 @@
                                               "default":  true
                                           },
                                           {
+                                              "name":  "paddle_v6_tiny",
+                                              "path":  "models\\paddle_v6_tiny",
+                                              "default":  true
+                                          },
+                                          {
+                                              "name":  "paddle_v5_devanagari",
+                                              "path":  "models\\paddle_v5_devanagari",
+                                              "default":  true
+                                          },
+                                          {
+                                              "name":  "textar",
+                                              "path":  "models\\textar",
+                                              "default":  true
+                                          },
+                                          {
+                                              "name":  "whisper-english",
+                                              "path":  "audio_models\\whisper-english",
+                                              "default":  true
+                                          },
+                                          {
                                               "name":  "dictionaries",
                                               "path":  "models\\dictionaries",
                                               "default":  false

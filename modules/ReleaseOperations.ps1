@@ -69,6 +69,131 @@ function Get-NextVersion {
     return ($parts -join '.')
 }
 
+# ── What every installer release must carry (all apps) ───────────────────────
+# 1. The server address. The apps read it from bundled-keys.properties, which the build workflow writes from the
+#    repository's Actions secrets. A missing secret only makes the workflow print a warning, and the installer then
+#    works on the developer's machine (its own local settings) but not on any other computer, where the user has no
+#    configuration file to add. So a publishing step first checks that the repository has those secrets and stops
+#    before tagging or dispatching when one is missing. An app entry may list its own names in "requiredSecrets";
+#    otherwise the check covers the server secrets below that its workflow actually reads.
+# 2. The Windows install steps (SmartScreen and Smart App Control). The installers are not signed yet, and Smart
+#    App Control blocks them without a "Run anyway" button. After a release is published, the follow-up adds the
+#    guide below to the release page once (the marker line tells it is there already), whatever the app's workflow
+#    wrote as the body.
+$script:ServerSecretNames = @('SUPABASE_URL', 'SUPABASE_KEY')
+
+$script:WindowsInstallGuide = @'
+<!-- buda-instalacao-windows -->
+---
+
+## Instalação no Windows
+
+**Não é preciso nenhum arquivo de configuração.** O endereço do servidor já vem dentro do instalador: não procure nem crie arquivos `.ini`, `.json` ou `.cfg`. Baixe o instalador `.exe` desta página e dê dois cliques nele.
+
+### Se aparecer "O Windows protegeu o computador" (SmartScreen)
+
+Clique em **Mais informações** e depois em **Executar assim mesmo**.
+
+### Se o Windows bloquear o aplicativo sem oferecer "Executar assim mesmo" (Controle Inteligente de Aplicativos)
+
+A mensagem fala em *Controle Inteligente de Aplicativos* (ou diz *"Parte deste aplicativo foi bloqueada"*). Esse bloqueio não é o SmartScreen nem o antivírus: ele barra programas que ainda não têm uma assinatura digital reconhecida pela Microsoft e não aceita exceção para um programa só. Para instalar e usar o app:
+
+1. Abra o menu Iniciar, digite **Segurança do Windows** e abra o aplicativo.
+2. Clique em **Controle de aplicativos e do navegador**.
+3. Clique em **Configurações do Controle Inteligente de Aplicativos**.
+4. Selecione **Desativado** e confirme (o Windows pode pedir a senha de administrador).
+5. Volte à pasta Downloads e execute o instalador de novo.
+
+Mantenha o Controle Inteligente de Aplicativos **desativado enquanto usar o app**: ele também impede que o programa já instalado abra, não só a instalação.
+
+- No Windows 11 com as atualizações a partir de abril de 2026, dá para reativá-lo depois na mesma tela. Em versões mais antigas, depois de desativado ele só volta reinstalando ou restaurando o Windows.
+- Se a opção estiver cinza (bloqueada), o computador pode ser gerenciado por uma escola ou empresa: peça ao administrador.
+
+---
+
+## Installing on Windows
+
+**No configuration file is needed.** The server address is built into the installer; there is no `.ini`, `.json` or `.cfg` to find or create. Download the `.exe` installer from this page and double-click it.
+
+- **"Windows protected your PC" (SmartScreen):** click **More info**, then **Run anyway**.
+- **Blocked by Smart App Control** (there is no "Run anyway" button; the message names *Smart App Control* or says *"Part of this app has been blocked"*): open **Windows Security** → **App & browser control** → **Smart App Control settings** → **Off**, confirm, and run the installer again. Keep it off while you use the app: Smart App Control also stops the installed program from starting. On Windows 11 with the updates from April 2026 on, you can turn it back on from the same page; on older builds, turning it back on requires resetting or reinstalling Windows. If the setting is greyed out, the PC may be managed by a school or company: ask its administrator.
+'@
+
+# The secrets a published installer of this app cannot do without, or none (container images, apps without a
+# workflow, and apps whose workflow reads no server secret).
+function Get-RequiredBuildSecrets {
+    param($app)
+    if (-not $app -or $app.outputKind -eq 'container-image' -or -not $app.workflow) { return @() }
+    $explicit = @($app.requiredSecrets | Where-Object { $_ })
+    if ($explicit.Count -gt 0) { return @($explicit | ForEach-Object { [string]$_ }) }
+    $root = [string]$app.repoRoot
+    if (-not $root) { return @() }
+    $workflowFile = Join-Path (Join-Path $root '.github\workflows') ([string]$app.workflow)
+    if (-not (Test-Path -LiteralPath $workflowFile -PathType Leaf)) { return @() }
+    $text = [IO.File]::ReadAllText($workflowFile)
+    $used = @([regex]::Matches($text, 'secrets\.([A-Za-z_][A-Za-z0-9_]*)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    return @($script:ServerSecretNames | Where-Object { $used -contains $_ })
+}
+
+# One job line that ends the job before a publishing step when the repository that builds the app lacks one of
+# its server secrets, or when the secrets cannot be read (unknown is treated as missing). $null when there is
+# nothing to check. gh lists secret names only; the values never leave GitHub.
+function Build-ServerSecretGateCommand {
+    param($app)
+    $need = @(Get-RequiredBuildSecrets $app)
+    if ($need.Count -eq 0) { return $null }
+    $slug = Resolve-AppRepo $app
+    if (-not $slug) { return $null }
+    $repo = Quote-PS $slug
+    $names = ($need | ForEach-Object { Quote-PS $_ }) -join ', '
+    return "`$__need = @($names); `$__have = @(gh secret list --repo $repo --json name --jq '.[].name' 2>`$null); " +
+        "if (`$LASTEXITCODE) { Write-Host 'Could not read the Actions secrets of $slug, so it is unknown whether the installer would carry the server address. Nothing was started.' -ForegroundColor Red; exit 1 }; " +
+        "`$__miss = @(`$__need | Where-Object { `$__have -notcontains `$_ }); " +
+        "if (`$__miss.Count) { Write-Host (`"$slug has no Actions secret `" + (`$__miss -join ', ') + `": the installer would ship without the server address, and the app could not connect on any other computer. Add it with Actions secrets... in the bootstrap group, then retry. Nothing was started.`") -ForegroundColor Red; exit 1 }; " +
+        "Write-Host ('Server address secrets present in ${slug}: ' + (`$__need -join ', ')) -ForegroundColor Green"
+}
+
+# The sealed apps (classes in app.sealed) open only with a lease from the access server, whose address the build
+# writes into the jar (boot/acesso.properties) from the repository variables BUDA_ACCESS_URL and
+# BUDA_ACCESS_PUBLISHABLE_KEY. The apps accept only a publishable key (sb_publishable_...): with the legacy JWT anon
+# key the jar's address is ignored, and the app opens only on a computer that knows the server from elsewhere (the
+# developer's ~/.budasuite/equipe/projeto.json or InstaladorBUDA's fix-inbox.json). The variables an app's workflow
+# reads, or none.
+function Get-RequiredAccessVariables {
+    param($app)
+    if (-not $app -or $app.outputKind -eq 'container-image' -or -not $app.workflow) { return @() }
+    $root = [string]$app.repoRoot
+    if (-not $root) { return @() }
+    $workflowFile = Join-Path (Join-Path $root '.github\workflows') ([string]$app.workflow)
+    if (-not (Test-Path -LiteralPath $workflowFile -PathType Leaf)) { return @() }
+    if ([IO.File]::ReadAllText($workflowFile) -notmatch 'vars\.BUDA_ACCESS_PUBLISHABLE_KEY') { return @() }
+    return @('BUDA_ACCESS_URL', 'BUDA_ACCESS_PUBLISHABLE_KEY')
+}
+
+# One job line that ends the job before a publishing step when the access-server variables are missing or the key
+# is not a publishable one. Only the key's prefix is checked, and nothing of it is printed. $null when there is
+# nothing to check.
+function Build-AccessVariableGateCommand {
+    param($app)
+    if (@(Get-RequiredAccessVariables $app).Count -eq 0) { return $null }
+    $slug = Resolve-AppRepo $app
+    if (-not $slug) { return $null }
+    $repo = Quote-PS $slug
+    # ForEach-Object unrolls the array, which Windows PowerShell's ConvertFrom-Json emits as one object.
+    return "`$__vars = @(gh variable list --repo $repo --json name,value 2>`$null | ConvertFrom-Json | ForEach-Object { `$_ }); " +
+        "if (`$LASTEXITCODE) { Write-Host 'Could not read the Actions variables of ${slug}, so it is unknown whether the installer would know the access server. Nothing was started.' -ForegroundColor Red; exit 1 }; " +
+        "`$__url = [string](`$__vars | Where-Object name -eq 'BUDA_ACCESS_URL').value; `$__pk = [string](`$__vars | Where-Object name -eq 'BUDA_ACCESS_PUBLISHABLE_KEY').value; " +
+        "if (-not `$__url.StartsWith('https://') -or -not `$__pk.StartsWith('sb_publishable_')) { Write-Host '${slug}: BUDA_ACCESS_URL / BUDA_ACCESS_PUBLISHABLE_KEY are missing, or the key is not a publishable key (sb_publishable_...). The installer would open only on a computer that already knows the access server. Set the variables, then retry. Nothing was started.' -ForegroundColor Red; exit 1 }; " +
+        "Write-Host ('Access server variables of ${slug}: ' + `$__url + ', publishable key') -ForegroundColor Green"
+}
+
+# The install guide for this app's release page, base64 for a job line; '' when its releases have no installers.
+function Get-InstallGuideB64 {
+    param($app)
+    if (-not $app -or $app.outputKind -eq 'container-image') { return '' }
+    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:WindowsInstallGuide))
+}
+
 # ── Command builders (each returns an array of plain commands) ────────────────
 function Build-UploadCommands {
     param($app, [string[]]$SelectedModels)
@@ -191,11 +316,14 @@ function Build-TagCommands {
     if ($ReplaceExistingTag -and -not $tagState.RemoteTagExists) {
         throw "Remote tag $tag does not exist, so there is no existing tag to move."
     }
+    # A pushed tag always builds a published installer, so the server-secret check runs before the tag moves.
+    $gate = @()
+    if ($app.outputKind -ne 'container-image') { $gate = @(@(Build-ServerSecretGateCommand $app) + @(Build-AccessVariableGateCommand $app) | Where-Object { $_ }) }
     if (-not $ReplaceExistingTag -and $tagState.LocalTagExists -and -not $tagState.RemoteTagExists -and -not $tagState.ReleaseExists) {
         $localCommit = (& git -C $repo rev-parse "refs/tags/$tag^{}").Trim()
         $headCommit = (& git -C $repo rev-parse HEAD).Trim()
         if ($localCommit -ne $headCommit) { throw "Local tag $tag points at another commit; inspect it before retrying." }
-        return @("git -C `"$repo`" push origin refs/tags/$tag")
+        return @($gate) + @("git -C `"$repo`" push origin refs/tags/$tag")
     }
     if (-not $ReplaceExistingTag -and ($tagState.LocalTagExists -or $tagState.RemoteTagExists -or $tagState.ReleaseExists)) {
         throw "Tag or release $tag already exists. Choose a new version, or explicitly use retag-deploy with replaceExistingTag:true and confirm:true."
@@ -220,7 +348,7 @@ function Build-TagCommands {
     }
     if ([string]::IsNullOrWhiteSpace($ReleaseNotes)) {
         # No note → lightweight tag; the build workflow uses its default release message.
-        return @("git -C `"$repo`" tag $tagOption$tag", "git -C `"$repo`" push $pushOption origin refs/tags/$tag")
+        return @($gate) + @("git -C `"$repo`" tag $tagOption$tag", "git -C `"$repo`" push $pushOption origin refs/tags/$tag")
     }
     # Note provided → ANNOTATED tag carrying the note as its message. The build
     # workflow reads the tag message on a tag push and uses it as the GitHub Release
@@ -228,7 +356,7 @@ function Build-TagCommands {
     # Base64 keeps the (possibly multi-line) note a single safe token in the command list.
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ReleaseNotes))
     $tmp = '$env:TEMP\instaladorbuda-relnote.txt'
-    return @(
+    return @($gate) + @(
         "[IO.File]::WriteAllText(`"$tmp`", [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64')))",
         "git -C `"$repo`" tag $tagOption-a $tag -F `"$tmp`"",
         "git -C `"$repo`" push $pushOption origin refs/tags/$tag",
@@ -318,6 +446,42 @@ function Get-ReleasePlan {
     if ($tagState.ReleaseExists) { $blockers += "GitHub release $tag already exists." }
     if ($dirtyPaths.Count -gt 0) { $warnings += "Working tree has $($dirtyPaths.Count) changed or untracked path(s); the tag will point at HEAD only." }
     if ($branch -eq 'HEAD') { $warnings += 'Repository is on a detached HEAD.' }
+    # The server address the installer must carry (see "What every installer release must carry").
+    $requiredSecrets = @(Get-RequiredBuildSecrets $app)
+    $secretRepo = Resolve-AppRepo $app
+    if ($requiredSecrets.Count -gt 0 -and $secretRepo -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $secretNames = @(& gh secret list --repo $secretRepo --json name --jq '.[].name' 2>$null)
+            $secretExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousErrorActionPreference }
+        if ($secretExit -ne 0) {
+            $warnings += "Could not read the Actions secrets of $secretRepo; Deploy and Trigger will check $($requiredSecrets -join ', ') again and stop if they cannot."
+        } else {
+            $missingSecrets = @($requiredSecrets | Where-Object { $secretNames -notcontains $_ })
+            if ($missingSecrets.Count -gt 0) {
+                $blockers += "$secretRepo has no Actions secret $($missingSecrets -join ', '): the installer would ship without the server address. Add it with Actions secrets..."
+            }
+        }
+    }
+    if (@(Get-RequiredAccessVariables $app).Count -gt 0 -and $secretRepo -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $accessVars = @(& gh variable list --repo $secretRepo --json name,value 2>$null | ConvertFrom-Json | ForEach-Object { $_ })
+            $varsExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousErrorActionPreference }
+        if ($varsExit -ne 0) {
+            $warnings += "Could not read the Actions variables of $secretRepo; Deploy and Trigger will check the access server again and stop if they cannot."
+        } else {
+            $accessUrl = [string]($accessVars | Where-Object name -eq 'BUDA_ACCESS_URL').value
+            $accessKey = [string]($accessVars | Where-Object name -eq 'BUDA_ACCESS_PUBLISHABLE_KEY').value
+            if (-not $accessUrl.StartsWith('https://') -or -not $accessKey.StartsWith('sb_publishable_')) {
+                $blockers += "${secretRepo}: BUDA_ACCESS_URL / BUDA_ACCESS_PUBLISHABLE_KEY missing, or not a publishable key (sb_publishable_...): the installer would open only on a computer that already knows the access server."
+            }
+        }
+    }
     $release = $null
     if ($app.outputKind -ne 'container-image') {
         $previousErrorActionPreference = $ErrorActionPreference
@@ -351,6 +515,7 @@ function Get-ReleasePlan {
             localTagExists = [bool]$tagState.LocalTagExists
             remoteTagExists = [bool]$tagState.RemoteTagExists
             releaseExists = [bool]$tagState.ReleaseExists
+            requiredSecrets = $requiredSecrets
             release = $release
         }
     }
@@ -379,7 +544,11 @@ function Build-DispatchCommands {
         $argList += "-f"; $argList += (Quote-PS "$($inp.name)=$val")
     }
     # Run from the app's repoRoot so gh infers the GitHub repo from the git remote.
-    return @("gh workflow run $($app.workflow) $($argList -join ' ')")
+    $dispatch = "gh workflow run $($app.workflow) $($argList -join ' ')"
+    # A published build must carry the server address; a test build (Publish unchecked) is not checked.
+    $gate = @()
+    if ($Publish) { $gate = @(@(Build-ServerSecretGateCommand $app) + @(Build-AccessVariableGateCommand $app) | Where-Object { $_ }) }
+    return @($gate) + @($dispatch)
 }
 
 # ── Publish-from-run helpers (publish an already-built run, no rebuild) ───────
@@ -824,6 +993,30 @@ function Show-ReleaseStatus {
     return $true
 }
 
+# Adds the Windows install guide (base64, from Get-InstallGuideB64) to the end of a release's body, once: its
+# first line is a marker, and a body that already has it is left as it is. The workflow's own notes stay above
+# it. A failure here is reported and does not fail the job: the release itself is already there.
+function Add-ReleaseInstallGuide {
+    param([string]$Repo, [string]$Tag, [string]$GuideB64)
+    if (-not $GuideB64) { return }
+    $guide = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($GuideB64))
+    $marker = ($guide -split "`r?`n")[0]
+    $r = Read-GhJson @('release', 'view', $Tag, '--repo', $Repo, '--json', 'body')
+    if (-not $r) { Write-Host "  Windows install guide: could not read the body of $Tag; not added." -ForegroundColor Yellow; return }
+    $body = [string]$r.body
+    if ($body.Contains($marker)) { Write-Host '  Windows install guide: already on the release page.'; return }
+    $text = if ([string]::IsNullOrWhiteSpace($body)) { $guide } else { $body.TrimEnd() + "`n`n" + $guide }
+    $file = Join-Path $env:TEMP ('instaladorbuda-relguide-' + [guid]::NewGuid().ToString('N') + '.md')
+    try {
+        [IO.File]::WriteAllText($file, $text, (New-Object System.Text.UTF8Encoding($false)))
+        & gh release edit $Tag --repo $Repo --notes-file $file | Out-Null
+        if ($LASTEXITCODE) { Write-Host "  Windows install guide: gh could not edit $Tag (exit $LASTEXITCODE); not added." -ForegroundColor Yellow }
+        else { Write-Host '  Windows install guide: added to the release page (SmartScreen and Smart App Control steps).' -ForegroundColor Green }
+    } finally {
+        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+    }
+}
+
 # A test build (Publish unchecked) makes no release; its installers are run artifacts.
 function Show-RunArtifacts {
     param([string]$Repo, [string]$RunId)
@@ -837,10 +1030,12 @@ function Show-RunArtifacts {
 # Follows what a step started and reports the result. -Kind: 'push' (Deploy),
 # 'dispatch' (Trigger), 'release' (Publish from run / Un-draft: no build to follow).
 # Returns the exit code for the job: 0, or 1 when the run did not succeed or the
-# release it should have made is missing.
+# release it should have made is missing. -GuideB64: the Windows install guide, added to
+# the release page once the release is there (Add-ReleaseInstallGuide).
 function Invoke-FollowUp {
     param([string]$Kind, [string]$AppRepo, [string]$Workflow, [string]$ReleaseRepo, [string]$Tag,
-          [bool]$Publish, [datetime]$Since, [int]$LastExit = 0, [switch]$StatusLines, [switch]$ImageOnly)
+          [bool]$Publish, [datetime]$Since, [int]$LastExit = 0, [switch]$StatusLines, [switch]$ImageOnly,
+          [string]$GuideB64 = '')
     if ($LastExit -ne 0) {
         Write-Host "The last command failed (exit $LastExit) - not following the build." -ForegroundColor Red
         return $LastExit
@@ -864,6 +1059,7 @@ function Invoke-FollowUp {
     }
     if ($StatusLines) { Write-Host '::status::checking the release...' }
     if (-not (Show-ReleaseStatus -Repo $ReleaseRepo -Tag $Tag)) { $code = 1 }
+    elseif ($GuideB64) { Add-ReleaseInstallGuide -Repo $ReleaseRepo -Tag $Tag -GuideB64 $GuideB64 }
     return $code
 }
 
@@ -873,7 +1069,7 @@ function Invoke-FollowUp {
 function Build-FollowUpLines {
     param($app, [string]$Kind, [string]$Version, [bool]$Publish)
     if (-not $HasGh) { return @("Write-Host 'gh not found - cannot follow the build or report the release.' -ForegroundColor Yellow") }
-    $defs = foreach ($f in 'Read-GhJson', 'ConvertTo-UtcTime', 'Format-Duration', 'Watch-WorkflowRun', 'Show-ReleaseStatus', 'Show-RunArtifacts', 'Invoke-FollowUp') {
+    $defs = foreach ($f in 'Read-GhJson', 'ConvertTo-UtcTime', 'Format-Duration', 'Watch-WorkflowRun', 'Show-ReleaseStatus', 'Add-ReleaseInstallGuide', 'Show-RunArtifacts', 'Invoke-FollowUp') {
         "function $f {" + [Environment]::NewLine + (Get-Item "function:$f").ScriptBlock.ToString() + [Environment]::NewLine + '}'
     }
     # A command that already failed keeps its exit code: the follow-up's own result only fills in an OK job.
@@ -884,6 +1080,7 @@ function Build-FollowUpLines {
         ' -ReleaseRepo ' + (Quote-PS (Resolve-ReleaseRepo $app)) +
         ' -Tag '         + (Quote-PS "$($app.tagPrefix)$Version")
     if ($app.outputKind -eq 'container-image') { $call += ' -ImageOnly' }
+    else { $call += ' -GuideB64 ' + (Quote-PS (Get-InstallGuideB64 $app)) }
     return @($defs) + $call + 'if (-not $__code) { $__code = $__fu }'
 }
 

@@ -849,6 +849,19 @@ function New-JobTab {
         if (-not $commands -or $commands.Count -eq 0) { & $appendLog "Nothing to do for this target."; return }
         $tabState.LastCommands = $commands
 
+        # InstaladorBUDA's own folder for PowerShell jobs (%LOCALAPPDATA%\InstaladorBUDA\shell). A job that
+        # needs no repository runs there, and so does one whose folder is gone (a removed release
+        # worktree): before, Set-Location failed on the missing folder and the job died before its
+        # first command (2026-11-14: Make private on SuiteBUDA). Git steps there fail with "not a git
+        # repository" instead of acting on some other repository.
+        $shellHome = Join-Path $env:LOCALAPPDATA 'InstaladorBUDA\shell'
+        [void](New-Item -ItemType Directory -Force -Path $shellHome)
+        if ([string]::IsNullOrWhiteSpace($repoRoot)) { $repoRoot = $shellHome }
+        elseif (-not (Test-Path -LiteralPath $repoRoot -PathType Container)) {
+            & $appendLog "This session's folder no longer exists: $repoRoot. Running in $shellHome instead; set the Git folder again for repository steps."
+            $repoRoot = $shellHome
+        }
+
         if ($chkDry.Checked) {
             & $appendLog "[dry run] $label :"
             & $appendLog "    cd `"$repoRoot`""
@@ -910,7 +923,11 @@ function New-JobTab {
             "Write-Host 'Done.' -ForegroundColor Green"
             "exit `$__code"
         )
-        $tmp = Join-Path $env:TEMP ("instaladorbuda-run-" + [guid]::NewGuid().ToString('N') + ".ps1")
+        # The script lives in the shell folder, not %TEMP%: a temp cleanup cannot take it, and every
+        # job's script is in one known place.
+        $jobsDir = Join-Path $shellHome 'jobs'
+        [void](New-Item -ItemType Directory -Force -Path $jobsDir)
+        $tmp = Join-Path $jobsDir ("instaladorbuda-run-" + [guid]::NewGuid().ToString('N') + ".ps1")
         Set-Content -LiteralPath $tmp -Value $lines -Encoding UTF8
 
         # Run with stdout/stderr redirected into THIS TAB's log box, so several tabs can
@@ -919,7 +936,7 @@ function New-JobTab {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         # One Arguments string, not ArgumentList: ProcessStartInfo.ArgumentList does not
         # exist on .NET Framework, which is what the compiled exe runs on. $tmp is a GUID
-        # file name under %TEMP%, so quoting it is all the escaping it needs.
+        # file name under the shell folder, so quoting it is all the escaping it needs.
         $psi.FileName = 'pwsh'
         $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$tmp`""
         $psi.UseShellExecute = $false
@@ -1306,7 +1323,9 @@ function New-JobTab {
         }
         # Re-read the visibility when the change has finished — the job runs in the
         # background, so reading it right after starting it still got the old value.
-        & $run (Build-VisibilityCommands $repoSlug 'public') "Make $($app.name) repo public" $true $app.repoRoot $null $refreshVisibility
+        # Visibility needs no repository folder: it runs in the shell folder, so a session pointed at a
+        # removed worktree can still change it.
+        & $run (Build-VisibilityCommands $repoSlug 'public') "Make $($app.name) repo public" $true $null $null $refreshVisibility
     }.GetNewClosure())
     $btnMakePrivate.Add_Click({
         $app = Get-SessionApp (Get-App $cmbTarget.SelectedItem) $txtGitRoot.Text
@@ -1314,7 +1333,8 @@ function New-JobTab {
         if ($null -ne $app.manageVisibility -and -not [bool]$app.manageVisibility) { & $appendLog "Visibility changes are disabled for $($app.name)."; return }
         $repoSlug = Resolve-AppRepo $app
         if (-not $repoSlug) { & $appendLog "Could not resolve the GitHub repo for $($app.name) (no git remote?)."; return }
-        & $run (Build-VisibilityCommands $repoSlug 'private') "Make $($app.name) repo private" $true $app.repoRoot $null $refreshVisibility
+        # Visibility needs no repository folder (see Make public).
+        & $run (Build-VisibilityCommands $repoSlug 'private') "Make $($app.name) repo private" $true $null $null $refreshVisibility
     }.GetNewClosure())
 
     # ── Publish-from-run handlers ──────────────────────────────────────────────
